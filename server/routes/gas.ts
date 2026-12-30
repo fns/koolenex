@@ -200,12 +200,10 @@ router.delete(
       }>('SELECT ga_address FROM com_objects WHERE project_id=?', [pid])
       .some((co) => (co.ga_address || '').split(/\s+/).includes(gaD.address));
     if (linked) {
-      res
-        .status(409)
-        .json({
-          error:
-            'Group address is still linked. Unlink it from all group objects before deleting.',
-        });
+      res.status(409).json({
+        error:
+          'Group address is still linked. Unlink it from all group objects before deleting.',
+      });
       return;
     }
     db.run('DELETE FROM group_addresses WHERE id=? AND project_id=?', [
