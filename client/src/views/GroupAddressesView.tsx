@@ -1,3 +1,8 @@
+import {
+  matchesSearch,
+  normalizeSearch,
+  gaSearchFields,
+} from '../searchMatch.ts';
 import { useState, useEffect, useMemo, useContext } from 'react';
 import type { EnrichedGA } from '../../../shared/types.ts';
 import { useLocation } from 'react-router-dom';
@@ -9,6 +14,7 @@ import {
 } from '../contexts.ts';
 import {
   Btn,
+  Badge,
   Chip,
   Spinner,
   TH,
@@ -21,6 +27,7 @@ import {
 } from '../primitives.tsx';
 import { useColumns, ColumnPicker, dlCSV } from '../columns.tsx';
 import { RtfText } from '../rtf.tsx';
+import { errMessage } from '../api.ts';
 import { usePersistedState } from '../hooks/usePersistedState.ts';
 import styles from './GroupAddressesView.module.css';
 
@@ -46,6 +53,7 @@ export function GroupAddressesView() {
     : undefined;
   const dpt = useDpt();
   const [search, setSearch] = useState('');
+  const [orphansOnly, setOrphansOnly] = useState(false);
   const [viewMode, setViewMode] = useState(
     () => localStorage.getItem('knx-ga-mode') || 'tree',
   );
@@ -63,6 +71,7 @@ export function GroupAddressesView() {
   const [newSaving, setNewSaving] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState<EnrichedGA | null>(null);
   const [deleteInProgress, setDeleteInProgress] = useState(false);
+  const [actionError, setActionError] = useState('');
   // mid=null creates at main-group level
   const [inlineCreate, setInlineCreate] = useState<{
     main: number;
@@ -126,12 +135,14 @@ export function GroupAddressesView() {
     }
     setViewMode('tree');
     setSearch('');
+    setOrphansOnly(false);
     setExpand(newExpand);
   }, [jumpTo]);
 
   const handleCreate = async () => {
     if (!newAddr.trim() || !newName.trim() || !onCreateGA) return;
     setNewSaving(true);
+    setActionError('');
     try {
       await onCreateGA({
         address: newAddr.trim(),
@@ -143,7 +154,7 @@ export function GroupAddressesView() {
       setNewDpt('');
       setCreating(false);
     } catch (e) {
-      console.error(e);
+      setActionError(errMessage(e));
     }
     setNewSaving(false);
   };
@@ -179,6 +190,7 @@ export function GroupAddressesView() {
   const handleInlineCreate = async () => {
     if (!inlineAddr.trim() || !inlineName.trim() || !onCreateGA) return;
     setInlineSaving(true);
+    setActionError('');
     try {
       await onCreateGA({
         address: inlineAddr.trim(),
@@ -210,15 +222,17 @@ export function GroupAddressesView() {
     } catch {}
   }, [expand]);
 
-  const filtered = gas.filter((g) => {
-    const s = search.toLowerCase();
-    return (
-      !s ||
-      g.address.includes(s) ||
-      g.name.toLowerCase().includes(s) ||
-      g.dpt.toLowerCase().includes(s)
-    );
-  });
+  const searchText = normalizeSearch(search);
+  // A GA is an orphan only when no communication object links to it,
+  // regardless of the object's direction or communication flags.
+  const isOrphan = (g: EnrichedGA) =>
+    (gaDeviceMap[g.address]?.length ?? 0) === 0;
+  const orphanCount = gas.filter(isOrphan).length;
+  const filtered = gas.filter(
+    (g) =>
+      (!orphansOnly || isOrphan(g)) &&
+      matchesSearch(searchText, ...gaSearchFields(g)),
+  );
   const mains: number[] = [...new Set(filtered.map((g) => g.main_g))].sort(
     (a, b) => a - b,
   );
@@ -334,10 +348,14 @@ export function GroupAddressesView() {
   const handleConfirmDelete = async () => {
     if (!deleteConfirm || !onDeleteGA) return;
     setDeleteInProgress(true);
+    setActionError('');
     try {
       await onDeleteGA(deleteConfirm.id);
       setDeleteConfirm(null);
-    } catch (_) {}
+    } catch (e) {
+      setActionError(errMessage(e));
+      setDeleteConfirm(null);
+    }
     setDeleteInProgress(false);
   };
 
@@ -352,13 +370,21 @@ export function GroupAddressesView() {
           title={`Delete ${deleteConfirm.address} — ${deleteConfirm.name}?`}
           onConfirm={handleConfirmDelete}
           onCancel={() => setDeleteConfirm(null)}
-          confirmLabel={deleteInProgress ? 'Deleting…' : 'Yes, Delete'}
+          confirmLabel={
+            assocDevices.length
+              ? 'Unlink first'
+              : deleteInProgress
+                ? 'Deleting…'
+                : 'Yes, Delete'
+          }
+          confirmDisabled={deleteInProgress || assocDevices.length > 0}
         >
           {assocDevices.length > 0 ? (
             <>
               <div className={styles.confirmMb}>
-                This will also remove <strong>{assocDevices.length}</strong>{' '}
-                device association{assocDevices.length !== 1 ? 's' : ''}:
+                Unlink this address from its{' '}
+                <strong>{assocDevices.length}</strong> device association
+                {assocDevices.length !== 1 ? 's' : ''}:
               </div>
               <ul className={styles.assocList}>
                 {assocDevices.map((addr) => {
@@ -383,6 +409,17 @@ export function GroupAddressesView() {
         </ConfirmModal>
       )}
       <div className={styles.main}>
+        {actionError && (
+          <div
+            role="alert"
+            style={{ padding: '8px 14px', color: 'var(--red)' }}
+          >
+            {actionError}{' '}
+            <button type="button" onClick={() => setActionError('')}>
+              Dismiss
+            </button>
+          </div>
+        )}
         <SectionHeader
           title="Group Addresses"
           count={filtered.length}
@@ -392,6 +429,14 @@ export function GroupAddressesView() {
               value={search}
               onChange={setSearch}
               placeholder="Search GAs…"
+            />,
+            <Badge
+              key="orphans"
+              label={`Orphans (${orphanCount})`}
+              color="var(--amber)"
+              title="Show group addresses with no linked group objects"
+              active={orphansOnly}
+              onClick={() => setOrphansOnly((p) => !p)}
             />,
             <Chip
               key="tree"
@@ -494,7 +539,8 @@ export function GroupAddressesView() {
               const middles: number[] = [
                 ...new Set(mainGAs.map((g) => g.middle_g)),
               ].sort((a, b) => a - b);
-              const mainExpanded = search ? true : expand[main] !== false;
+              const mainExpanded =
+                searchText || orphansOnly ? true : expand[main] !== false;
               const mainName = mainGAs[0]?.main_group_name;
               return (
                 <div key={`m${main}`}>
@@ -590,11 +636,16 @@ export function GroupAddressesView() {
                       const placeholder2 = allInGroup.find(
                         (g) => g.sub_g === null,
                       );
-                      const subs = allInGroup.filter((g) => g.sub_g !== null);
+                      // Include stored two-level addresses while filtering, so the
+                      // orphan rows agree with the flat view and CSV export.
+                      const subs = allInGroup.filter(
+                        (g) => orphansOnly || g.sub_g !== null,
+                      );
                       const midKey = `${main}/${mid}`;
-                      const midExpanded = search
-                        ? true
-                        : expand[midKey] === true;
+                      const midExpanded =
+                        searchText || orphansOnly
+                          ? true
+                          : expand[midKey] === true;
                       const midName =
                         allInGroup.find((g) => g.middle_group_name)
                           ?.middle_group_name ||
@@ -744,7 +795,16 @@ export function GroupAddressesView() {
               );
             })
           )}
-          {filtered.length === 0 && <Empty icon="◆" msg="No group addresses" />}
+          {filtered.length === 0 && (
+            <Empty
+              icon="◆"
+              msg={
+                orphansOnly
+                  ? 'No matching orphan group addresses'
+                  : 'No group addresses'
+              }
+            />
+          )}
         </div>
       </div>
     </div>

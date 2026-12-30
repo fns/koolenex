@@ -1,3 +1,4 @@
+import { matchesSearch, normalizeSearch } from '../searchMatch.ts';
 import { useState, useEffect, useMemo, useRef, useContext } from 'react';
 import type { CatalogSection, CatalogItem } from '../../../shared/types.ts';
 import { useLocation } from 'react-router-dom';
@@ -92,20 +93,17 @@ export function CatalogView() {
   };
 
   const handleAddFromCatalog = (item: CatalogItem) => {
-    // order_number/product_ref are deliberately not passed: AddDeviceModal
-    // looks both up from the catalog entry for the chosen manufacturer and
-    // model, and never read them from `defaults` - passing them here was
-    // dead data.
     setAddDefaults({
       manufacturer: item.manufacturer,
       model: item.model || item.name,
+      catalogItem: item,
     });
   };
 
   const toggleSection = (id: string) =>
     setExpandedSections((prev) => ({ ...prev, [id]: !prev[id] }));
 
-  const sq = search.toLowerCase();
+  const sq = normalizeSearch(search);
 
   const { mfrGroups, filteredItemCount } = useMemo(() => {
     if (!catalog)
@@ -116,12 +114,15 @@ export function CatalogView() {
     const { sections = [], items = [] } = catalog;
 
     const filteredItems = sq
-      ? items.filter(
-          (i) =>
-            i.name.toLowerCase().includes(sq) ||
-            i.order_number.toLowerCase().includes(sq) ||
-            i.manufacturer.toLowerCase().includes(sq) ||
-            i.description.toLowerCase().includes(sq),
+      ? items.filter((i) =>
+          matchesSearch(
+            sq,
+            i.name,
+            i.order_number,
+            i.manufacturer,
+            i.description,
+            i.app_ref,
+          ),
         )
       : items;
 
@@ -246,6 +247,11 @@ export function CatalogView() {
                         {item.order_number}
                       </span>
                     )}
+                    {item.app_ref && (
+                      <span className={styles.orderNum} title={item.app_ref}>
+                        {item.app_ref}
+                      </span>
+                    )}
                     <span
                       onClick={() => handleAddFromCatalog(item)}
                       className={`bg ${styles.addBadge}`}
@@ -344,7 +350,11 @@ export function CatalogView() {
         <AddDeviceModal
           data={data}
           defaults={addDefaults}
-          onAdd={onAddDevice}
+          onAdd={async (body) => {
+            const device = await onAddDevice(body);
+            if (device) load();
+            return device;
+          }}
           onClose={() => setAddDefaults(null)}
         />
       )}

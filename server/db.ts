@@ -9,6 +9,7 @@ import initSqlJs from 'sql.js';
 import type { SqlJsDatabase, SqlJsStatic, SqlValue } from 'sql.js';
 import path from 'path';
 import fs from 'fs';
+import { randomUUID } from 'node:crypto';
 import type {
   Project,
   Device,
@@ -42,8 +43,10 @@ export async function init(
 ): Promise<void> {
   SQL = (await initSqlJs()) as SqlJsStatic;
 
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = null;
+  _inMemory = !!options.inMemory;
   if (options.inMemory) {
-    _inMemory = true;
     db = new SQL.Database();
     logger.info('db', 'Created in-memory database (test mode)');
   } else if (fs.existsSync(DB_PATH)) {
@@ -245,6 +248,7 @@ export async function init(
   migrate('devices', 'space_id', 'INTEGER');
   migrate('devices', 'parameters', "TEXT DEFAULT '[]'");
   migrate('devices', 'app_ref', "TEXT DEFAULT ''");
+  migrate('devices', 'catalog_item_id', "TEXT DEFAULT ''");
   migrate('devices', 'param_values', "TEXT DEFAULT '{}'");
   migrate('spaces', 'usage_id', "TEXT DEFAULT ''");
   migrate('devices', 'model_translations', "TEXT DEFAULT '{}'");
@@ -268,6 +272,7 @@ export async function init(
   // get 0.
   migrate('devices', 'has_address', 'INTEGER DEFAULT 1');
   migrate('catalog_items', 'model', "TEXT DEFAULT ''");
+  migrate('catalog_items', 'app_ref', "TEXT DEFAULT ''");
   migrate('catalog_items', 'bus_current', 'INTEGER DEFAULT 0');
   migrate('catalog_items', 'width_mm', 'REAL DEFAULT 0');
   migrate('catalog_items', 'is_power_supply', 'INTEGER DEFAULT 0');
@@ -402,6 +407,7 @@ export async function init(
       section_id   TEXT DEFAULT '',
       product_ref  TEXT DEFAULT '',
       h2p_ref      TEXT DEFAULT '',
+      app_ref      TEXT DEFAULT '',
       order_number TEXT DEFAULT '',
       manufacturer TEXT DEFAULT '',
       mfr_id       TEXT DEFAULT '',
@@ -538,7 +544,27 @@ export function save(): void {
   if (_inMemory) return;
   assertDb(db);
   const data = db.export(); // Uint8Array
-  fs.writeFileSync(DB_PATH, Buffer.from(data));
+  // sql.js export() closes/reopens the connection and resets connection pragmas.
+  db.run('PRAGMA foreign_keys = ON');
+  persistDatabaseFile(DB_PATH, data);
+}
+
+// Replace only after a complete, flushed image exists beside the original.
+// A failed write must never truncate the last valid project database.
+export function persistDatabaseFile(filename: string, data: Uint8Array): void {
+  const temp = filename + '.' + randomUUID() + '.tmp';
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temp, 'wx', 0o600);
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, filename);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+    if (fs.existsSync(temp)) fs.unlinkSync(temp);
+  }
 }
 
 // Debounced save — avoids hammering disk during bulk imports
@@ -546,8 +572,14 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 export function scheduleSave(delayMs = 200): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    save();
     saveTimer = null;
+    try {
+      save();
+    } catch (error) {
+      logger.error('db', 'Database save failed; previous file retained', {
+        error: String(error),
+      });
+    }
   }, delayMs);
 }
 
@@ -559,13 +591,14 @@ export function all<T = Record<string, unknown>>(
 ): T[] {
   assertDb(db);
   const stmt = db.prepare(sql);
-  stmt.bind(params as SqlValue[]);
-  const rows: T[] = [];
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject() as T);
+  try {
+    stmt.bind(params as SqlValue[]);
+    const rows: T[] = [];
+    while (stmt.step()) rows.push(stmt.getAsObject() as T);
+    return rows;
+  } finally {
+    stmt.free();
   }
-  stmt.free();
-  return rows;
 }
 
 export function get<T = Record<string, unknown>>(
